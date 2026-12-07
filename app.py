@@ -345,7 +345,10 @@ if st.button("🚀 開始掃描", type="primary", use_container_width=True):
             r = scan_one(t, mas, data[t])
         except Exception as e:
             r = {"ticker": t, "problem": f"{t} 計算失敗:{type(e).__name__}: {e}"}
-        (problems.append(r["problem"]) if "problem" in r else results.append(r))
+        if "problem" in r:
+            problems.append(r["problem"])
+        else:
+            results.append(r)
     st.session_state["res"] = {"results": results, "problems": problems, "total": len(watch)}
 
 res = st.session_state.get("res")
