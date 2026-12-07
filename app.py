@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import time
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -21,14 +23,87 @@ DEFAULT_WATCH = {
     "3231.TW": [20, 53], "1802.TW": [23, 58], "GC=F": [28],
 }
 DEFAULT_TEXT = "\n".join(f"{t}: {', '.join(map(str, m))}" for t, m in DEFAULT_WATCH.items())
+CACHE_SECONDS = 3600
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def load(ticker):
-    d = yf.download(ticker, start="2022-01-01", auto_adjust=True, progress=False)
-    return d.dropna()
+# ---------- 抓資料 ----------
+# 只快取「成功」的資料;失敗的不會被存起來,下次按掃描會重抓。
+@st.cache_resource
+def data_store():
+    return {}  # ticker -> (抓取時間, DataFrame)
 
 
+def _extract(raw, t):
+    """從 yf.download 的結果取出單一代號的資料,失敗回傳 None。"""
+    if raw is None or raw.empty:
+        return None
+    if isinstance(raw.columns, pd.MultiIndex):
+        if t in raw.columns.get_level_values(0):
+            d = raw[t]
+        elif t in raw.columns.get_level_values(1):
+            d = raw.xs(t, axis=1, level=1)
+        else:
+            return None
+    else:
+        d = raw
+    d = d.dropna()
+    return d if len(d) >= 5 else None
+
+
+def _yf_error(t):
+    try:
+        return str(yf.shared._ERRORS.get(t, "")).strip()
+    except Exception:
+        return ""
+
+
+def get_data(tickers, status=None):
+    """一次批次抓完需要的代號;批次失敗的再逐檔重試一次。回傳 (data, errors)。"""
+    store = data_store()
+    now = time.time()
+    need = [t for t in tickers if t not in store or now - store[t][0] > CACHE_SECONDS]
+    errors = {}
+
+    if need:
+        if status:
+            status.write(f"向 Yahoo 抓 {len(need)} 檔資料(一次批次)...")
+        try:
+            raw = yf.download(need, start="2022-01-01", auto_adjust=True,
+                              progress=False, group_by="ticker", threads=False)
+        except Exception as e:
+            raw = None
+            batch_err = f"{type(e).__name__}: {e}"
+        else:
+            batch_err = ""
+
+        failed = []
+        for t in need:
+            d = _extract(raw, t)
+            if d is None:
+                failed.append(t)
+            else:
+                store[t] = (time.time(), d)
+
+        for i, t in enumerate(failed):
+            if status:
+                status.write(f"重試 {t}({i + 1}/{len(failed)})...")
+            time.sleep(1)
+            try:
+                d = _extract(yf.download(t, start="2022-01-01", auto_adjust=True,
+                                         progress=False), t)
+                err = _yf_error(t)
+            except Exception as e:
+                d, err = None, f"{type(e).__name__}: {e}"
+            if d is None:
+                errors[t] = err or batch_err or "Yahoo 沒有回傳資料(可能被限流,稍後再試)"
+            else:
+                store[t] = (time.time(), d)
+
+    data = {t: store[t][1] for t in tickers if t in store}
+    return data, errors
+
+
+# ---------- 規則 ----------
 def scale2(c, v, n, aux_pos=0.75, vw=10, vm=1.0, small=0.005):
     ma = c.rolling(n).mean()
     va = v.rolling(vw).mean().shift(1)
@@ -82,11 +157,8 @@ def parse_watch(text):
     return watch
 
 
-def scan_one(t, mas, max_gap=5):
+def scan_one(t, mas, d, max_gap=5):
     """回傳 dict:problem(資料問題)或 rows/acts/close/date。"""
-    d = load(t)
-    if len(d) < 5:
-        return {"ticker": t, "problem": f"{t} 讀取失敗"}
     c, v = d["Close"].squeeze(), d["Volume"].squeeze()
     has_vol = v.fillna(0).tail(60).sum() > 0
     last = c.index[-1]
@@ -143,6 +215,7 @@ def scan_one(t, mas, max_gap=5):
     return out
 
 
+# ---------- 畫面 ----------
 st.title("📈 均線訊號掃描")
 st.caption("每行格式「代號: 均線1, 均線2」,例如 MU: 22, 49, 62。台股請加 .TW(如 2330.TW)。")
 
@@ -150,25 +223,35 @@ with st.expander("觀察清單(可自行修改,重新整理後會恢復預設)")
     text = st.text_area("清單", DEFAULT_TEXT, height=300, label_visibility="collapsed")
 verbose = st.checkbox("顯示所有股票明細(預設只顯示今天有訊號的)")
 
-if st.button("開始掃描", type="primary"):
+col1, col2 = st.columns([1, 1])
+run = col1.button("開始掃描", type="primary")
+if col2.button("清除已存資料並重抓"):
+    data_store().clear()
+    run = True
+
+if run:
     watch = parse_watch(text)
     if not watch:
         st.warning("請輸入至少一檔股票")
         st.stop()
 
+    with st.status("抓資料中...", expanded=False) as status:
+        data, errors = get_data(tuple(watch.keys()), status)
+        status.update(label=f"資料完成:{len(data)} / {len(watch)} 檔", state="complete")
+
     results, problems = [], []
-    bar = st.progress(0.0, text="抓資料中...")
-    for i, (t, mas) in enumerate(watch.items()):
+    for t, mas in watch.items():
+        if t not in data:
+            problems.append(f"{t} 讀取失敗:{errors.get(t, '沒有資料')}")
+            continue
         try:
-            r = scan_one(t, mas)
-        except Exception:
-            r = {"ticker": t, "problem": f"{t} 讀取失敗"}
+            r = scan_one(t, mas, data[t])
+        except Exception as e:
+            r = {"ticker": t, "problem": f"{t} 計算失敗:{type(e).__name__}: {e}"}
         if "problem" in r:
             problems.append(r["problem"])
         else:
             results.append(r)
-        bar.progress((i + 1) / len(watch), text=f"已處理 {i + 1} / {len(watch)}:{t}")
-    bar.empty()
 
     st.subheader("今日摘要")
     for k in ["買進/加碼", "賣出/出場", "觀察"]:
