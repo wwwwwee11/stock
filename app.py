@@ -500,10 +500,27 @@ with tab_all:
 EN_QUERY = {
     "^IXIC": "Nasdaq Composite", "^SOX": "Philadelphia Semiconductor Index", "^GSPC": "S&P 500",
     "^DJI": "Dow Jones", "BTC-USD": "Bitcoin", "GC=F": "gold price",
+    "QID": "Nasdaq 100", "PSQ": "Nasdaq 100", "DXD": "Dow Jones", "DOG": "Dow Jones",
 }
-GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+COMPANY = {
+    "AAPL": ["Apple"], "NVDA": ["Nvidia"], "MSFT": ["Microsoft"], "TSLA": ["Tesla"],
+    "GOOGL": ["Alphabet", "Google"], "AMZN": ["Amazon"], "META": ["Meta"], "INTC": ["Intel"],
+    "ORCL": ["Oracle"], "AMD": ["AMD"], "ARM": ["Arm Holdings", "Arm"], "ADBE": ["Adobe"],
+    "PLTR": ["Palantir"], "HOOD": ["Robinhood"], "ASML": ["ASML"], "NFLX": ["Netflix"],
+    "COST": ["Costco"], "NVO": ["Novo Nordisk"], "MP": ["MP Materials"], "WDC": ["Western Digital"],
+    "MU": ["Micron"], "SNDK": ["SanDisk"], "RKLB": ["Rocket Lab"], "AAOI": ["Applied Optoelectronics"],
+    "MRVL": ["Marvell"], "QCOM": ["Qualcomm"], "COIN": ["Coinbase"], "CRCL": ["Circle"],
+    "MSTR": ["Strategy", "MicroStrategy"], "BJ": ["BJ's"], "BTC-USD": ["Bitcoin", "BTC"],
+    "GC=F": ["gold"], "^IXIC": ["Nasdaq"], "^SOX": ["semiconductor", "chip"], "^GSPC": ["S&P"],
+    "^DJI": ["Dow"], "QID": ["Nasdaq"], "PSQ": ["Nasdaq"], "DXD": ["Dow"], "DOG": ["Dow"],
+}
+PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-2.5-flash"]
+SKIP_MODEL_WORDS = ("pro", "image", "tts", "embed", "live", "audio", "vision", "learnlm",
+                    "gemma", "robotics", "computer", "exp", "preview", "aqa", "veo", "imagen")
 AI_CACHE_SECONDS = 6 * 3600
 AI_MAX_PER_RUN = 10
+AI_DEFAULT_PICK = 5
+AI_GAP_SECONDS = 4  # 免費額度每分鐘次數有限,每檔之間稍等
 
 
 def get_secret(name, default=""):
@@ -515,12 +532,15 @@ def get_secret(name, default=""):
 
 @st.cache_resource
 def ai_store():
-    return {"model": None, "results": {}}  # results: ticker -> (時間, 分析結果)
+    return {"model": None, "models": None, "results": {}}
 
 
 def _google_news(t, limit=8):
     tw = t.endswith(".TW")
-    q = f"{NAMES.get(t, t)} 股價" if tw else f"{EN_QUERY.get(t, t)} stock"
+    if tw:
+        q = f"{NAMES.get(t, t)} 股價"
+    else:
+        q = f'"{(COMPANY.get(t) or [EN_QUERY.get(t, t)])[0]}" stock' if t in COMPANY else f"{EN_QUERY.get(t, t)} stock"
     params = {"q": q, "hl": "zh-TW" if tw else "en-US", "gl": "TW" if tw else "US",
               "ceid": "TW:zh-Hant" if tw else "US:en"}
     try:
@@ -541,6 +561,14 @@ def _google_news(t, limit=8):
     return out
 
 
+def _relevant(t, title):
+    if t.endswith(".TW"):
+        return True
+    words = [t.replace("^", "").split("-")[0]] + COMPANY.get(t, [])
+    low = title.lower()
+    return any(w.lower() in low for w in words if len(w) >= 2)
+
+
 def fetch_news(t, limit=8):
     items = []
     try:
@@ -550,7 +578,7 @@ def fetch_news(t, limit=8):
     for it in raw:
         c = it.get("content", it) if isinstance(it, dict) else {}
         title = c.get("title")
-        if not title:
+        if not title or not _relevant(t, title):
             continue
         url = ((c.get("canonicalUrl") or {}).get("url") or (c.get("clickThroughUrl") or {}).get("url")
                or c.get("link", ""))
@@ -560,7 +588,7 @@ def fetch_news(t, limit=8):
             date = pd.Timestamp(c["providerPublishTime"], unit="s").strftime("%Y-%m-%d")
         items.append({"title": title, "url": url, "source": source, "date": date,
                       "summary": str(c.get("summary") or c.get("description") or "")[:300]})
-    if len(items) < 3:
+    if len(items) < 4:
         items += _google_news(t)
     seen, out = set(), []
     for x in items:
@@ -570,41 +598,102 @@ def fetch_news(t, limit=8):
     return out[:limit]
 
 
+def list_models(key):
+    store = ai_store()
+    if store["models"] is not None:
+        return store["models"]
+    names = []
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         headers={"x-goog-api-key": key}, params={"pageSize": 200}, timeout=20)
+        if r.status_code == 200:
+            names = [m["name"].split("/", 1)[-1] for m in r.json().get("models", [])
+                     if "generateContent" in m.get("supportedGenerationMethods", [])]
+    except Exception:
+        names = []
+    store["models"] = names
+    return names
+
+
+def candidate_models(key):
+    store = ai_store()
+    pref = [m for m in [get_secret("GEMINI_MODEL", ""), store["model"]] + PREFERRED_MODELS if m]
+    avail = list_models(key)
+    if not avail:
+        return list(dict.fromkeys(pref))[:4]
+    first = [m for m in dict.fromkeys(pref) if m in avail]
+    rest = sorted((m for m in avail if m.startswith("gemini") and m not in first
+                   and not any(w in m for w in SKIP_MODEL_WORDS)), reverse=True)
+    rest = [m for m in rest if "lite" not in m] + [m for m in rest if "lite" in m]
+    return (first + rest)[:4]
+
+
+def _err_msg(r):
+    try:
+        msg = r.json().get("error", {}).get("message", "")
+    except Exception:
+        msg = r.text
+    return " ".join(str(msg).split())[:120]
+
+
+def _retry_delay(r):
+    try:
+        for d in r.json().get("error", {}).get("details", []):
+            if "retryDelay" in d:
+                return float(str(d["retryDelay"]).rstrip("s"))
+    except Exception:
+        pass
+    return 20.0
+
+
 def gemini_json(prompt, key):
     store = ai_store()
-    pref = get_secret("GEMINI_MODEL", "")
-    models = [m for m in [store["model"], pref] + GEMINI_MODELS if m]
-    models = list(dict.fromkeys(models))
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
-    last = "沒有可用的模型"
+    errs, limited = [], 0
+    models = candidate_models(key)
     for m in models:
-        try:
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json=body, timeout=90)
-        except Exception as e:
-            last = f"連線失敗({type(e).__name__})"
-            continue
-        if r.status_code == 429:
-            raise RuntimeError("Gemini 免費額度用完或請求太快,請稍後再試")
-        if r.status_code in (401, 403):
-            raise RuntimeError("API 金鑰無效或沒有權限,請檢查 Secrets 裡的 GEMINI_API_KEY")
-        if r.status_code != 200:
-            last = f"{m}: HTTP {r.status_code} {r.text[:150]}"
-            continue
-        try:
-            parts = r.json()["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-            data = json.loads(text)
-        except Exception as e:
-            last = f"{m}: 回應格式無法解析({type(e).__name__})"
-            continue
-        store["model"] = m
-        return data, m
-    raise RuntimeError(last)
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=body, timeout=120)
+            except Exception as e:
+                errs.append(f"{m}: 連線失敗或逾時({type(e).__name__})")
+                break
+            if r.status_code == 429:
+                wait = _retry_delay(r)
+                if attempt == 0 and wait <= 45:
+                    time.sleep(wait + 1)
+                    continue
+                limited += 1
+                errs.append(f"{m}: 額度或速率限制")
+                break
+            if r.status_code in (500, 502, 503, 504):
+                if attempt == 0:
+                    time.sleep(5)
+                    continue
+                errs.append(f"{m}: 伺服器忙碌(HTTP {r.status_code})")
+                break
+            if r.status_code in (401, 403) or (r.status_code == 400 and "api key" in r.text.lower()):
+                raise RuntimeError("API 金鑰無效或沒有權限,請檢查 Secrets 裡的 GEMINI_API_KEY")
+            if r.status_code != 200:
+                errs.append(f"{m}: HTTP {r.status_code} {_err_msg(r)}")
+                break
+            try:
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                data = json.loads(text)
+            except Exception as e:
+                errs.append(f"{m}: 回應格式無法解析({type(e).__name__})")
+                break
+            store["model"] = m
+            return data, m
+    if limited and limited == len(models):
+        raise RuntimeError("Gemini 免費額度用完或請求太快,請過幾分鐘再試(或改少選幾檔)")
+    raise RuntimeError(";".join(errs[-3:]) or "沒有可用的模型")
 
 
 def analyze(r, key):
@@ -741,12 +830,15 @@ if not gkey:
             '`GEMINI_API_KEY = "你的金鑰"`,儲存後重新整理。')
 else:
     by_t = {r["ticker"]: r for r in results}
-    default = [r["ticker"] for r in results if r["acts"]][:AI_MAX_PER_RUN]
+    default = [r["ticker"] for r in results if r["acts"]][:AI_DEFAULT_PICK]
     pick = st.multiselect(f"選要分析的股票(預設是今天有訊號的,一次最多 {AI_MAX_PER_RUN} 檔)",
                           list(by_t), default=default, max_selections=AI_MAX_PER_RUN)
     go = st.button("🤖 分析新聞", use_container_width=True)
     store = ai_store()["results"]
     if go and pick:
+        for t in pick:
+            if t in store and store[t][0] == 0:
+                del store[t]  # 上次失敗的清掉,這次重試
         bar = st.progress(0.0, text="分析中...")
         for i, t in enumerate(pick):
             hit = store.get(t)
@@ -759,7 +851,8 @@ else:
                     if "額度" in str(e) or "金鑰" in str(e):
                         st.error(str(e))
                         break
-                time.sleep(1)
+                if i < len(pick) - 1:
+                    time.sleep(AI_GAP_SECONDS)
         bar.empty()
     shown = [t for t in pick if t in store]
     if not shown:
