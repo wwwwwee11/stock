@@ -585,7 +585,7 @@ def gemini_json(prompt, key):
                 headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                 json=body, timeout=90)
         except Exception as e:
-            last = f"{type(e).__name__}: {e}"
+            last = f"連線失敗({type(e).__name__})"
             continue
         if r.status_code == 429:
             raise RuntimeError("Gemini 免費額度用完或請求太快,請稍後再試")
@@ -735,7 +735,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 st.markdown('<div class="section-title">🤖 AI 新聞分析</div>', unsafe_allow_html=True)
-gkey = get_secret("GEMINI_API_KEY", "")
+gkey = str(get_secret("GEMINI_API_KEY", "")).strip().strip('"').strip("“”").strip()
 if not gkey:
     st.info("還沒設定 Gemini API 金鑰。到「Manage app」→「⋮」→「Settings」→「Secrets」貼上:"
             '`GEMINI_API_KEY = "你的金鑰"`,儲存後重新整理。')
@@ -755,7 +755,7 @@ else:
                 try:
                     store[t] = (time.time(), analyze(by_t[t], gkey))
                 except Exception as e:
-                    store[t] = (0, {"error": str(e)})
+                    store[t] = (0, {"error": str(e).replace(gkey, "***") if gkey else str(e)})
                     if "額度" in str(e) or "金鑰" in str(e):
                         st.error(str(e))
                         break
