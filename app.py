@@ -514,7 +514,7 @@ COMPANY = {
     "GC=F": ["gold"], "^IXIC": ["Nasdaq"], "^SOX": ["semiconductor", "chip"], "^GSPC": ["S&P"],
     "^DJI": ["Dow"], "QID": ["Nasdaq"], "PSQ": ["Nasdaq"], "DXD": ["Dow"], "DOG": ["Dow"],
 }
-PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-2.5-flash"]
+PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-flash-latest"]
 SKIP_MODEL_WORDS = ("pro", "image", "tts", "embed", "live", "audio", "vision", "learnlm",
                     "gemma", "robotics", "computer", "exp", "preview", "aqa", "veo", "imagen")
 AI_CACHE_SECONDS = 6 * 3600
@@ -532,7 +532,7 @@ def get_secret(name, default=""):
 
 @st.cache_resource
 def ai_store():
-    return {"model": None, "models": None, "results": {}}
+    return {"model": None, "models": None, "results": {}, "dead": set(), "no_think": set()}
 
 
 def _google_news(t, limit=8):
@@ -620,7 +620,9 @@ def candidate_models(key):
     pref = [m for m in [get_secret("GEMINI_MODEL", ""), store["model"]] + PREFERRED_MODELS if m]
     avail = list_models(key)
     if not avail:
-        return list(dict.fromkeys(pref))[:4]
+        return [m for m in dict.fromkeys(pref) if m not in store["dead"]][:4]
+    dead = store["dead"]
+    avail = [m for m in avail if m not in dead]
     first = [m for m in dict.fromkeys(pref) if m in avail]
     rest = sorted((m for m in avail if m.startswith("gemini") and m not in first
                    and not any(w in m for w in SKIP_MODEL_WORDS)), reverse=True)
@@ -648,24 +650,33 @@ def _retry_delay(r):
 
 def gemini_json(prompt, key):
     store = ai_store()
-    body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
     errs, limited = [], 0
     models = candidate_models(key)
     for m in models:
-        for attempt in range(2):
+        think = m not in store["no_think"]
+        attempt = 0
+        while attempt < 2:
+            cfg = {"responseMimeType": "application/json", "temperature": 0.3}
+            if think:
+                cfg["thinkingConfig"] = {"thinkingLevel": "low"}  # 少想一點,回得比較快
+            body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}
             try:
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
                     headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                    json=body, timeout=120)
+                    json=body, timeout=150)
             except Exception as e:
                 errs.append(f"{m}: 連線失敗或逾時({type(e).__name__})")
                 break
+            if r.status_code == 400 and think and "think" in r.text.lower():
+                store["no_think"].add(m)  # 這個模型不支援調整思考程度,改用預設再送一次
+                think = False
+                continue
             if r.status_code == 429:
                 wait = _retry_delay(r)
                 if attempt == 0 and wait <= 45:
                     time.sleep(wait + 1)
+                    attempt += 1
                     continue
                 limited += 1
                 errs.append(f"{m}: 額度或速率限制")
@@ -673,11 +684,16 @@ def gemini_json(prompt, key):
             if r.status_code in (500, 502, 503, 504):
                 if attempt == 0:
                     time.sleep(5)
+                    attempt += 1
                     continue
                 errs.append(f"{m}: 伺服器忙碌(HTTP {r.status_code})")
                 break
             if r.status_code in (401, 403) or (r.status_code == 400 and "api key" in r.text.lower()):
                 raise RuntimeError("API 金鑰無效或沒有權限,請檢查 Secrets 裡的 GEMINI_API_KEY")
+            if r.status_code == 404:
+                store["dead"].add(m)  # 這個模型不能用,之後直接跳過
+                errs.append(f"{m}: 模型不可用")
+                break
             if r.status_code != 200:
                 errs.append(f"{m}: HTTP {r.status_code} {_err_msg(r)}")
                 break
