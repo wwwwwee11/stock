@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
 import html
+import json
+import math
 import time
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 
 import numpy as np
+import requests
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -80,6 +85,20 @@ table.sig td.ma {color: #d1d5db; font-weight: 700; width: 18%;}
 table.sig td.pos.up, table.sig td.dist.up {color: #4ade80;}
 table.sig td.pos.dn, table.sig td.dist.dn {color: #f87171;}
 .note {color: #6b7280; font-size: .85rem; margin-top: 6px;}
+.indrow {display: flex; gap: 14px; flex-wrap: wrap; margin: 10px 0 6px;}
+.indbox {flex: 1; min-width: 240px; background: #0b1220; border: 1px solid #1f2937;
+  border-radius: 12px; padding: 10px 12px;}
+.indh {display: flex; align-items: center; gap: 8px; color: #9ca3af; font-size: .85rem; font-weight: 700;}
+.indh b {color: #e5e7eb; font-size: 1.05rem;}
+.indv {color: #d1d5db; font-size: .9rem; margin-top: 6px;}
+.rsibar {position: relative; height: 8px; border-radius: 4px; margin-top: 10px;
+  background: linear-gradient(90deg, #3b82f6 0 30%, #374151 30% 70%, #f59e0b 70% 100%);}
+.rsimark {position: absolute; top: -4px; width: 4px; height: 16px; background: #e5e7eb;
+  border-radius: 2px; transform: translateX(-50%);}
+.rsiscale {position: relative; height: 14px; font-size: .7rem; color: #6b7280;}
+.rsiscale span {position: absolute; transform: translateX(-50%);}
+.rsiscale span:nth-child(1) {left: 0; transform: none;} .rsiscale span:nth-child(2) {left: 30%;}
+.rsiscale span:nth-child(3) {left: 70%;} .rsiscale span:nth-child(4) {right: 0; transform: none;}
 .section-title {font-size: 1.3rem; font-weight: 800; margin: 22px 0 6px;}
 </style>
 """, unsafe_allow_html=True)
@@ -259,6 +278,24 @@ def scan_one(t, mas, d, max_gap=5):
             tip, kind = f"持有{int(pos*100)}%", "hold"
         out["rows"].append({"ma": f"MA{n}", "above": bool(above.iloc[-1]), "dist": dist, "tip": tip, "kind": kind})
     out["chart"] = chart.tail(120)
+
+    # 輔助指標(只顯示,不影響買賣規則)
+    rsi = calc_rsi(c)
+    dif, dea, hist = calc_macd(c)
+    if dif.iloc[-1] > dea.iloc[-1] and dif.iloc[-2] <= dea.iloc[-2]:
+        cross = "今日黃金交叉"
+    elif dif.iloc[-1] < dea.iloc[-1] and dif.iloc[-2] >= dea.iloc[-2]:
+        cross = "今日死亡交叉"
+    else:
+        cross = ""
+    out["ind"] = {
+        "rsi": float(rsi.iloc[-1]), "dif": float(dif.iloc[-1]), "dea": float(dea.iloc[-1]),
+        "hist": float(hist.iloc[-1]), "hist_grow": abs(hist.iloc[-1]) > abs(hist.iloc[-2]),
+        "cross": cross,
+    }
+    out["chart_rsi"] = pd.DataFrame({"RSI(14)": rsi}).tail(120)
+    out["chart_macd"] = pd.DataFrame({"DIF": dif, "DEA": dea}).tail(120)
+    out["chart_hist"] = pd.DataFrame({"柱狀體": hist}).tail(120)
     return out
 
 
@@ -267,6 +304,53 @@ def pills(items, kind):
     if not items:
         return '<span class="pill flat">無</span>'
     return "".join(f'<span class="pill {kind}">{html.escape(x)}</span>' for x in items)
+
+
+def calc_rsi(c, n=14):
+    d = c.diff()
+    gain = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    loss = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return (100 - 100 / (1 + rs)).fillna(100)
+
+
+def calc_macd(c, fast=12, slow=26, sig=9):
+    dif = c.ewm(span=fast, adjust=False).mean() - c.ewm(span=slow, adjust=False).mean()
+    dea = dif.ewm(span=sig, adjust=False).mean()
+    return dif, dea, dif - dea
+
+
+def rsi_zone(v):
+    if v >= 70:
+        return "超買", "watch"
+    if v <= 30:
+        return "超賣", "hold"
+    return "中性", "flat"
+
+
+def macd_state(ind):
+    if ind["cross"]:
+        return ind["cross"], "buy" if "黃金" in ind["cross"] else "sell"
+    side = "多方(DIF 在 DEA 上)" if ind["dif"] > ind["dea"] else "空方(DIF 在 DEA 下)"
+    return side, "flat"
+
+
+def ind_html(ind):
+    zone, zcls = rsi_zone(ind["rsi"])
+    mtxt, mcls = macd_state(ind)
+    trend = "擴大" if ind["hist_grow"] else "縮小"
+    return f"""
+<div class="indrow">
+  <div class="indbox">
+    <div class="indh">RSI(14)<b>{ind["rsi"]:.1f}</b><span class="pill {zcls}">{zone}</span></div>
+    <div class="rsibar"><div class="rsimark" style="left:{min(max(ind["rsi"], 0), 100):.1f}%"></div></div>
+    <div class="rsiscale"><span>0</span><span>30</span><span>70</span><span>100</span></div>
+  </div>
+  <div class="indbox">
+    <div class="indh">MACD(12,26,9)<span class="pill {mcls}">{html.escape(mtxt)}</span></div>
+    <div class="indv">DIF {ind["dif"]:.2f} ・ DEA {ind["dea"]:.2f} ・ 柱狀體 {ind["hist"]:+.2f}({trend})</div>
+  </div>
+</div>"""
 
 
 def metric_card(label, num, kind):
@@ -297,6 +381,7 @@ def stock_card(r):
       <span class="chg {chg_cls}"> {r['chg']:+.2f}%</span><span class="dt">{r['date']}</span></div>
   </div>
   <table class="sig">{rows}</table>{note}
+  {ind_html(r["ind"]) if "ind" in r else ""}
 </div>"""
 
 
@@ -306,8 +391,14 @@ def show_cards(rs, key):
         return
     for r in rs:
         st.markdown(stock_card(r), unsafe_allow_html=True)
-        with st.expander(f"{r['ticker']} 走勢圖(近 120 天)"):
+        with st.expander(f"{r['ticker']} 走勢圖・RSI・MACD(近 120 天)"):
             st.line_chart(r["chart"], height=260)
+            if "chart_rsi" in r:
+                st.caption("RSI(14):70 以上超買、30 以下超賣")
+                st.line_chart(r["chart_rsi"], height=140)
+                st.caption("MACD(12,26,9):DIF、DEA 與柱狀體")
+                st.line_chart(r["chart_macd"], height=150)
+                st.bar_chart(r["chart_hist"], height=110)
 
 
 # ---------- 側邊欄 ----------
@@ -369,6 +460,19 @@ st.markdown('<div class="section-title">今日摘要</div>', unsafe_allow_html=T
 st.markdown(f"<div><b>🟢 買進/加碼</b> {pills(acts['buy'], 'buy')}</div>", unsafe_allow_html=True)
 st.markdown(f"<div><b>🔴 賣出/出場</b> {pills(acts['sell'], 'sell')}</div>", unsafe_allow_html=True)
 st.markdown(f"<div><b>🟡 觀察</b> {pills(acts['watch'], 'watch')}</div>", unsafe_allow_html=True)
+ind_alerts = []
+for r in results:
+    ind = r.get("ind")
+    if not ind:
+        continue
+    zone, zcls = rsi_zone(ind["rsi"])
+    if zone != "中性":
+        ind_alerts.append((f'{r["ticker"]} RSI {ind["rsi"]:.0f} {zone}', zcls))
+    if ind["cross"]:
+        ind_alerts.append((f'{r["ticker"]} MACD {ind["cross"]}', "buy" if "黃金" in ind["cross"] else "sell"))
+alert_html = "".join(f'<span class="pill {k}">{html.escape(x)}</span>' for x, k in ind_alerts) \
+    or '<span class="pill flat">無</span>'
+st.markdown(f"<div><b>📊 指標提醒(輔助,不影響策略)</b> {alert_html}</div>", unsafe_allow_html=True)
 st.caption("訊號僅供參考,不構成投資建議;隔天開盤價可能與收盤價不同。")
 
 if problems:
@@ -390,3 +494,287 @@ with tab_sig:
     show_cards([r for r in results if r["acts"]], "sig")
 with tab_all:
     show_cards(results, "all")
+
+
+# ================= AI 新聞分析 =================
+EN_QUERY = {
+    "^IXIC": "Nasdaq Composite", "^SOX": "Philadelphia Semiconductor Index", "^GSPC": "S&P 500",
+    "^DJI": "Dow Jones", "BTC-USD": "Bitcoin", "GC=F": "gold price",
+}
+GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+AI_CACHE_SECONDS = 6 * 3600
+AI_MAX_PER_RUN = 10
+
+
+def get_secret(name, default=""):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
+@st.cache_resource
+def ai_store():
+    return {"model": None, "results": {}}  # results: ticker -> (時間, 分析結果)
+
+
+def _google_news(t, limit=8):
+    tw = t.endswith(".TW")
+    q = f"{NAMES.get(t, t)} 股價" if tw else f"{EN_QUERY.get(t, t)} stock"
+    params = {"q": q, "hl": "zh-TW" if tw else "en-US", "gl": "TW" if tw else "US",
+              "ceid": "TW:zh-Hant" if tw else "US:en"}
+    try:
+        r = requests.get("https://news.google.com/rss/search", params=params, timeout=10,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        root = ET.fromstring(r.content)
+    except Exception:
+        return []
+    out = []
+    for it in list(root.iter("item"))[:limit]:
+        date = ""
+        try:
+            date = parsedate_to_datetime(it.findtext("pubDate", "")).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+        out.append({"title": it.findtext("title", ""), "url": it.findtext("link", ""),
+                    "source": it.findtext("source", "Google News"), "date": date, "summary": ""})
+    return out
+
+
+def fetch_news(t, limit=8):
+    items = []
+    try:
+        raw = yf.Ticker(t).news or []
+    except Exception:
+        raw = []
+    for it in raw:
+        c = it.get("content", it) if isinstance(it, dict) else {}
+        title = c.get("title")
+        if not title:
+            continue
+        url = ((c.get("canonicalUrl") or {}).get("url") or (c.get("clickThroughUrl") or {}).get("url")
+               or c.get("link", ""))
+        source = (c.get("provider") or {}).get("displayName") or c.get("publisher", "")
+        date = str(c.get("pubDate") or c.get("displayTime") or "")[:10]
+        if not date and c.get("providerPublishTime"):
+            date = pd.Timestamp(c["providerPublishTime"], unit="s").strftime("%Y-%m-%d")
+        items.append({"title": title, "url": url, "source": source, "date": date,
+                      "summary": str(c.get("summary") or c.get("description") or "")[:300]})
+    if len(items) < 3:
+        items += _google_news(t)
+    seen, out = set(), []
+    for x in items:
+        if x["title"] and x["title"] not in seen:
+            seen.add(x["title"])
+            out.append(x)
+    return out[:limit]
+
+
+def gemini_json(prompt, key):
+    store = ai_store()
+    pref = get_secret("GEMINI_MODEL", "")
+    models = [m for m in [store["model"], pref] + GEMINI_MODELS if m]
+    models = list(dict.fromkeys(models))
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
+    last = "沒有可用的模型"
+    for m in models:
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json=body, timeout=90)
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            continue
+        if r.status_code == 429:
+            raise RuntimeError("Gemini 免費額度用完或請求太快,請稍後再試")
+        if r.status_code in (401, 403):
+            raise RuntimeError("API 金鑰無效或沒有權限,請檢查 Secrets 裡的 GEMINI_API_KEY")
+        if r.status_code != 200:
+            last = f"{m}: HTTP {r.status_code} {r.text[:150]}"
+            continue
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+            data = json.loads(text)
+        except Exception as e:
+            last = f"{m}: 回應格式無法解析({type(e).__name__})"
+            continue
+        store["model"] = m
+        return data, m
+    raise RuntimeError(last)
+
+
+def analyze(r, key):
+    t = r["ticker"]
+    news = fetch_news(t)
+    if not news:
+        return {"score": 0, "label": "中性", "summary": "找不到近期新聞。", "themes": [],
+                "impact": "", "news": [], "model": ""}
+    signals = ";".join(f'{x["ma"]} {x["tip"]}' for x in r["rows"])
+    lines = "\n".join(f'{i + 1}. [{x["date"]}][{x["source"]}] {x["title"]}'
+                      + (f' — {x["summary"]}' if x["summary"] else "") for i, x in enumerate(news))
+    prompt = f"""你是股票新聞分析師。以下是 {t}({NAMES.get(t, t)})最近的新聞與技術面訊號。
+只根據這些新聞,判斷對股價的短期影響,全部用繁體中文,輸出 JSON,格式:
+{{"score": -100 到 100 的整數(負數偏空、正數偏多), "label": "偏多" 或 "偏空" 或 "中性",
+"summary": "2 到 3 句,說明最近發生什麼事",
+"themes": ["最多 4 個關鍵主題,每個不超過 8 個字"],
+"impact": "1 到 2 句,對股價可能的影響與要留意的風險"}}
+新聞不足以判斷時,score 給 0、label 給中性,並在 summary 說明。不要給買賣建議。
+技術面:{signals}
+收盤 {r["close"]:.2f},當日漲跌 {r["chg"]:+.2f}%
+{ind_text(r)}
+新聞:
+{lines}"""
+    data, model = gemini_json(prompt, key)
+    try:
+        score = int(round(float(data.get("score", 0))))
+    except Exception:
+        score = 0
+    score = max(-100, min(100, score))
+    return {"score": score, "label": str(data.get("label", "中性")),
+            "summary": str(data.get("summary", "")), "themes": [str(x) for x in data.get("themes", [])][:4],
+            "impact": str(data.get("impact", "")), "news": news, "model": model}
+
+
+def gauge_svg(score, uid):
+    s = max(-100, min(100, score))
+    ang = math.pi * (1 - (s + 100) / 200)
+    x, y = 100 + 66 * math.cos(ang), 100 - 66 * math.sin(ang)
+    return f"""<svg viewBox="0 0 200 112" width="190" height="106">
+<defs><linearGradient id="g{uid}" x1="0" x2="1">
+<stop offset="0" stop-color="#ef4444"/><stop offset=".5" stop-color="#f59e0b"/><stop offset="1" stop-color="#22c55e"/>
+</linearGradient></defs>
+<path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="url(#g{uid})" stroke-width="14" stroke-linecap="round"/>
+<line x1="100" y1="100" x2="{x:.1f}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="4" stroke-linecap="round"/>
+<circle cx="100" cy="100" r="7" fill="#e5e7eb"/></svg>"""
+
+
+def ind_text(r):
+    ind = r.get("ind")
+    if not ind:
+        return ""
+    return (f'RSI(14) {ind["rsi"]:.1f}({rsi_zone(ind["rsi"])[0]});'
+            f'MACD DIF {ind["dif"]:.2f} / DEA {ind["dea"]:.2f} / 柱狀體 {ind["hist"]:+.2f},'
+            f'{macd_state(ind)[0]}')
+
+
+def rsi_gauge_svg(v, uid):
+    v = min(max(v, 0), 100)
+    ang = math.pi * (1 - v / 100)
+    x, y = 100 + 66 * math.cos(ang), 100 - 66 * math.sin(ang)
+
+    def arc(a0, a1, color):
+        p0 = (100 + 80 * math.cos(math.pi * (1 - a0 / 100)), 100 - 80 * math.sin(math.pi * (1 - a0 / 100)))
+        p1 = (100 + 80 * math.cos(math.pi * (1 - a1 / 100)), 100 - 80 * math.sin(math.pi * (1 - a1 / 100)))
+        return (f'<path d="M{p0[0]:.1f} {p0[1]:.1f} A80 80 0 0 1 {p1[0]:.1f} {p1[1]:.1f}" fill="none" '
+                f'stroke="{color}" stroke-width="14"/>')
+    return f"""<svg viewBox="0 0 200 112" width="190" height="106">
+{arc(0, 30, "#3b82f6")}{arc(30, 70, "#4b5563")}{arc(70, 100, "#f59e0b")}
+<line x1="100" y1="100" x2="{x:.1f}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="4" stroke-linecap="round"/>
+<circle cx="100" cy="100" r="7" fill="#e5e7eb"/></svg>"""
+
+
+def rsi_block(r, uid):
+    ind = r.get("ind")
+    if not ind:
+        return ""
+    zone, zcls = rsi_zone(ind["rsi"])
+    color = {"watch": "#fbbf24", "hold": "#60a5fa", "flat": "#d1d5db"}[zcls]
+    return f"""<div class="aigauge">{rsi_gauge_svg(ind["rsi"], f"r{uid}")}
+      <div class="aiscore" style="color:{color}">{ind["rsi"]:.0f}</div>
+      <div class="ailabel" style="color:{color}">RSI {zone}</div></div>"""
+
+
+def macd_line(r):
+    ind = r.get("ind")
+    if not ind:
+        return ""
+    mtxt, mcls = macd_state(ind)
+    return (f'<div class="aih">📊 MACD</div><div><span class="pill {mcls}">{html.escape(mtxt)}</span>'
+            f' DIF {ind["dif"]:.2f} ・ DEA {ind["dea"]:.2f} ・ 柱狀體 {ind["hist"]:+.2f}'
+            f'({"擴大" if ind["hist_grow"] else "縮小"})</div>')
+
+
+def ai_card(r, a, uid):
+    kind = "buy" if a["score"] > 15 else "sell" if a["score"] < -15 else "watch"
+    color = {"buy": "#4ade80", "sell": "#f87171", "watch": "#fbbf24"}[kind]
+    sig = "".join(f'<span class="pill {x["kind"]}">{html.escape(x["ma"])} {html.escape(x["tip"])}</span>'
+                  for x in r["rows"] if x["kind"] != "flat")
+    themes = "".join(f'<span class="pill hold">#{html.escape(x)}</span>' for x in a["themes"])
+    return f"""
+<div class="scard">
+  <div class="top"><div><span class="tk">{html.escape(r["ticker"])}</span>
+  <span class="nm">{html.escape(NAMES.get(r["ticker"], ""))}</span></div>
+  <div><span class="px">{r["close"]:,.2f}</span><span class="chg {"up" if r["chg"] >= 0 else "dn"}"> {r["chg"]:+.2f}%</span></div></div>
+  <div class="aiwrap">
+    <div class="aigauge">{gauge_svg(a["score"], uid)}
+      <div class="aiscore" style="color:{color}">{a["score"]:+d}</div>
+      <div class="ailabel" style="color:{color}">新聞面 {html.escape(a["label"])}</div></div>
+    {rsi_block(r, uid)}
+    <div class="aitext">
+      <div class="aih">📰 發生什麼事</div><div>{html.escape(a["summary"])}</div>
+      <div class="aih">📈 可能影響</div><div>{html.escape(a["impact"])}</div>
+      <div style="margin-top:8px">{themes}</div>
+      <div class="aih">⚙️ 均線訊號</div><div>{sig or '<span class="pill flat">空手</span>'}</div>
+      {macd_line(r)}
+    </div>
+  </div>
+</div>"""
+
+
+st.markdown("""<style>
+.aiwrap {display:flex; gap:18px; flex-wrap:wrap; margin-top:10px;}
+.aigauge {text-align:center; min-width:190px;}
+.aiscore {font-size:2rem; font-weight:800; margin-top:-8px;}
+.ailabel {font-weight:700;}
+.aitext {flex:1; min-width:260px; color:#d1d5db; line-height:1.6;}
+.aih {color:#9ca3af; font-size:.85rem; font-weight:700; margin:10px 0 2px;}
+</style>""", unsafe_allow_html=True)
+
+st.markdown('<div class="section-title">🤖 AI 新聞分析</div>', unsafe_allow_html=True)
+gkey = get_secret("GEMINI_API_KEY", "")
+if not gkey:
+    st.info("還沒設定 Gemini API 金鑰。到「Manage app」→「⋮」→「Settings」→「Secrets」貼上:"
+            '`GEMINI_API_KEY = "你的金鑰"`,儲存後重新整理。')
+else:
+    by_t = {r["ticker"]: r for r in results}
+    default = [r["ticker"] for r in results if r["acts"]][:AI_MAX_PER_RUN]
+    pick = st.multiselect(f"選要分析的股票(預設是今天有訊號的,一次最多 {AI_MAX_PER_RUN} 檔)",
+                          list(by_t), default=default, max_selections=AI_MAX_PER_RUN)
+    go = st.button("🤖 分析新聞", use_container_width=True)
+    store = ai_store()["results"]
+    if go and pick:
+        bar = st.progress(0.0, text="分析中...")
+        for i, t in enumerate(pick):
+            hit = store.get(t)
+            if not hit or time.time() - hit[0] > AI_CACHE_SECONDS:
+                bar.progress(i / len(pick), text=f"抓新聞、AI 分析中:{t}({i + 1}/{len(pick)})")
+                try:
+                    store[t] = (time.time(), analyze(by_t[t], gkey))
+                except Exception as e:
+                    store[t] = (0, {"error": str(e)})
+                    if "額度" in str(e) or "金鑰" in str(e):
+                        st.error(str(e))
+                        break
+                time.sleep(1)
+        bar.empty()
+    shown = [t for t in pick if t in store]
+    if not shown:
+        st.caption("選好股票後按「分析新聞」。同一檔 6 小時內重按會直接用上次的結果,節省額度。")
+    for i, t in enumerate(shown):
+        a = store[t][1]
+        if "error" in a:
+            st.warning(f"{t} 分析失敗:{a['error']}")
+            continue
+        st.markdown(ai_card(by_t[t], a, i), unsafe_allow_html=True)
+        with st.expander(f"{t} 新聞來源({len(a['news'])} 則)"):
+            for n in a["news"]:
+                meta = " · ".join(x for x in [n["date"], n["source"]] if x)
+                st.markdown(f"- [{n['title']}]({n['url']})  \n  <span style='color:#6b7280'>{html.escape(meta)}</span>",
+                            unsafe_allow_html=True)
+    if shown:
+        used = next((store[t][1].get("model") for t in shown if store[t][1].get("model")), "")
+        st.caption(f"AI 摘要由 Gemini({used})根據新聞標題產生,可能有誤,僅供參考,不構成投資建議。")
